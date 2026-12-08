@@ -1,7 +1,6 @@
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
-from rectpack import newPacker, PackingMode, PackingBin
 import rectpack.maxrects as maxrects
 import os
 from collections import Counter, defaultdict
@@ -64,6 +63,38 @@ total_parts_count = len(all_parts)
 
 
 # ====================== УПАКОВКА ======================
+def pack_sheet(parts, indices, sheet_l, sheet_w, pack_algo_class):
+    """Pack one sheet, placing each part at most once.
+
+    Same strategy as rectpack's Global packer (always place the remaining part
+    with the best fit next), but rotation is decided per part: grain-locked
+    parts are only tried as-is, rotatable parts in both orientations.
+    rectpack itself only supports rotation on/off for the whole sheet.
+    """
+    sheet = pack_algo_class(sheet_l, sheet_w, rot=False)
+    remaining = list(indices)
+
+    while remaining:
+        best = None
+        for idx in remaining:
+            p = parts[idx]
+            orientations = [(p['l'], p['w'])]
+            if p['can_rotate'] and p['l'] != p['w']:
+                orientations.append((p['w'], p['l']))
+            for w, h in orientations:
+                fit = sheet.fitness(w, h)
+                if fit is not None and (best is None or fit < best[0]):
+                    best = (fit, idx, w, h)
+        if best is None:
+            break
+        _, idx, w, h = best
+        sheet.add_rect(w, h, rid=idx)
+        remaining.remove(idx)
+
+    # Same tuple shape as rectpack's rect_list(): (bin, x, y, w, h, rid)
+    return [(0, r.x, r.y, r.width, r.height, r.rid) for r in sheet.rectangles]
+
+
 def try_pack_with_algo(parts, stock_df, pack_algo_class, kerf=KERF):
     available_stock = stock_df.copy()
     remaining_indices = list(range(len(parts)))
@@ -75,19 +106,9 @@ def try_pack_with_algo(parts, stock_df, pack_algo_class, kerf=KERF):
         best_eff = -1.0
 
         for _, s_row in available_stock[available_stock['Qty'] > 0].iterrows():
-            packer = newPacker(mode=PackingMode.Offline, bin_algo=PackingBin.Global, pack_algo=pack_algo_class)
-            packer.add_bin(s_row['Length'] - kerf, s_row['Width'] - kerf)
-
-            for orig_idx in remaining_indices:
-                p = parts[orig_idx]
-                if p['can_rotate']:
-                    packer.add_rect(p['l'], p['w'], rid=orig_idx)
-                    packer.add_rect(p['w'], p['l'], rid=orig_idx)
-                else:
-                    packer.add_rect(p['l'], p['w'], rid=orig_idx)
-
-            packer.pack()
-            rect_list = packer.rect_list()
+            rect_list = pack_sheet(parts, remaining_indices,
+                                   s_row['Length'] - kerf, s_row['Width'] - kerf,
+                                   pack_algo_class)
             if not rect_list:
                 continue
 
@@ -233,7 +254,9 @@ if best_solution:
 
     layout_groups = defaultdict(list)
     for rect_list, w, h, eff, desc in best_solution['placed_rects']:
-        key = (desc, round(w), round(h))
+        # Group only truly identical cutting plans: same sheet AND same placements.
+        placements = tuple(sorted((r[1], r[2], r[3], r[4], all_parts[r[5]]['id']) for r in rect_list))
+        key = (desc, round(w), round(h), placements)
         layout_groups[key].append((rect_list, w, h, eff, desc))
 
     colors = plt.cm.Set3(np.linspace(0, 1, 12))
